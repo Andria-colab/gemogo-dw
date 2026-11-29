@@ -1,14 +1,14 @@
-/* =====================================================================
+/*
    DATA ENGINEERING COURSE - PROJECT 2
    GemoGo: Designing a Data Warehouse for Food Delivery
    GemoGoDW: Step 4 (create the empty warehouse) and Step 5 (queries)
 
    Group members:
-     Andria Beridze
-     <teammate 2 - full name>
-     <teammate 3 - full name>
-     <teammate 4 - full name>
-   ===================================================================== */
+      Lizi Makharadze
+      Ana Maisuradze
+      Andria Beridze
+      Luka Akirtava
+ */
 
 -- =====================================================================
 -- STEP 4: CREATE THE EMPTY WAREHOUSE
