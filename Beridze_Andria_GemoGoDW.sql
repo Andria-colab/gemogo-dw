@@ -184,9 +184,9 @@ CREATE TABLE fact.OrderDelivery (
     FoodAmount       DECIMAL(10,2) NOT NULL,     -- additive, sum of NetAmount
     DeliveryFee      DECIMAL(10,2) NOT NULL,     -- additive
     TipAmount        DECIMAL(10,2) NOT NULL,     -- additive
-    MinutesToAccept  INT           NULL,         -- non-additive, NULL until accepted
-    MinutesToPickUp  INT           NULL,         -- non-additive, NULL until picked up
-    MinutesToDeliver INT           NULL,         -- non-additive, PlacedAt -> DeliveredAt
+    MinutesToAccept  INT           NULL,         -- additive, NULL until accepted
+    MinutesToPickUp  INT           NULL,         -- additive, NULL until picked up
+    MinutesToDeliver INT           NULL,         -- additive, PlacedAt -> DeliveredAt
     RestaurantStars  INT           NULL,         -- non-additive, NULL = not rated
     CourierStars     INT           NULL,         -- non-additive, NULL = not rated
     CONSTRAINT PK_OrderDelivery PRIMARY KEY (OrderID),
@@ -344,13 +344,14 @@ GO
 -- order date.
 -- History: AS IT WAS. CustomerKey points to the customer version valid on
 -- the order date, so Nino's January order stays Regular after she became
--- VIP in May. Only delivered orders count as sales.
+-- VIP in May. Only delivered orders count as sales. FoodAmount is the sum
+-- of NetAmount of the order's lines, so fact.OrderDelivery is enough and
+-- the two fact tables are not joined.
 SELECT   c.Segment,
-         COUNT(DISTINCT ol.OrderID) AS Orders,
-         SUM(ol.NetAmount)          AS FoodSales
-FROM     fact.OrderLine     AS ol
-JOIN     dim.Customer       AS c  ON c.CustomerKey = ol.CustomerKey
-JOIN     fact.OrderDelivery AS od ON od.OrderID    = ol.OrderID
+         COUNT(*)           AS Orders,
+         SUM(od.FoodAmount) AS FoodSales
+FROM     fact.OrderDelivery AS od
+JOIN     dim.Customer       AS c ON c.CustomerKey = od.CustomerKey
 WHERE    od.OrderStatus = N'Delivered'
 GROUP BY c.Segment
 ORDER BY c.Segment;
@@ -413,18 +414,19 @@ GO
 -- History: AS IT WAS. RestaurantKey points to the restaurant version valid
 -- on the order date, so Pizza Roma's orders before 1 July 2026 use 15%
 -- and later orders use 18%. Grouping by RestaurantID puts all versions of one
--- restaurant in one row per month. Only delivered orders count.
+-- restaurant in one row per month. Only delivered orders count. FoodAmount
+-- is the sum of NetAmount of the order's lines, so fact.OrderDelivery is
+-- enough and the two fact tables are not joined.
 SELECT   r.RestaurantID,
          r.RestaurantName,
          d.[Year],
          d.[Month],
          d.MonthName,
-         SUM(ol.NetAmount)                                   AS FoodSales,
-         CAST(SUM(ol.NetAmount * r.CommissionRate) AS DECIMAL(10,2)) AS Commission
-FROM     fact.OrderLine     AS ol
-JOIN     dim.Restaurant     AS r  ON r.RestaurantKey = ol.RestaurantKey
-JOIN     dim.[Date]         AS d  ON d.DateKey       = ol.OrderDateKey
-JOIN     fact.OrderDelivery AS od ON od.OrderID      = ol.OrderID
+         SUM(od.FoodAmount)                                           AS FoodSales,
+         CAST(SUM(od.FoodAmount * r.CommissionRate) AS DECIMAL(10,2)) AS Commission
+FROM     fact.OrderDelivery AS od
+JOIN     dim.Restaurant     AS r ON r.RestaurantKey = od.RestaurantKey
+JOIN     dim.[Date]         AS d ON d.DateKey       = od.PlacedDateKey
 WHERE    od.OrderStatus = N'Delivered'
 GROUP BY r.RestaurantID, r.RestaurantName, d.[Year], d.[Month], d.MonthName
 ORDER BY d.[Year], d.[Month], r.RestaurantID;
