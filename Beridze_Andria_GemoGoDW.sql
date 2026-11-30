@@ -249,8 +249,10 @@ FROM   DateList;
 -- 1095 + 2 = 1097 rows.
 INSERT INTO dim.[Date] (DateKey, FullDate, [Year], Quarter, [Month], MonthName,
                         DayOfWeek, IsWeekend, IsHoliday, HolidayName)
-VALUES (-1, NULL, 0, 0, 0, N'Unknown', N'Unknown', 0, 0, N'Unknown'),
-       (-2, NULL, 0, 0, 0, N'N/A',     N'N/A',     0, 0, N'N/A');
+VALUES (-1, NULL, 0, 0, 0, N'Unknown', N'Unknown', 0, 0, N'Unknown');
+INSERT INTO dim.[Date] (DateKey, FullDate, [Year], Quarter, [Month], MonthName,
+                        DayOfWeek, IsWeekend, IsHoliday, HolidayName)
+VALUES (-2, NULL, 0, 0, 0, N'N/A', N'N/A', 0, 0, N'N/A');
 
 -- Public holidays of Georgia, 2026
 UPDATE d
@@ -328,8 +330,10 @@ DBCC CHECKIDENT ('dim.MenuItem', RESEED, 0);
 SET IDENTITY_INSERT dim.Courier ON;
 INSERT INTO dim.Courier (CourierKey, CourierID, VehicleType, City, HiredDate,
                          ValidFrom, ValidTo, IsCurrent)
-VALUES (-1, -1, N'Unknown', N'Unknown', NULL, '1900-01-01', '9999-12-31', 1),
-       (-2, -2, N'N/A',     N'N/A',     NULL, '1900-01-01', '9999-12-31', 1);
+VALUES (-1, -1, N'Unknown', N'Unknown', NULL, '1900-01-01', '9999-12-31', 1);
+INSERT INTO dim.Courier (CourierKey, CourierID, VehicleType, City, HiredDate,
+                         ValidFrom, ValidTo, IsCurrent)
+VALUES (-2, -2, N'N/A', N'N/A', NULL, '1900-01-01', '9999-12-31', 1);
 SET IDENTITY_INSERT dim.Courier OFF;
 DBCC CHECKIDENT ('dim.Courier', RESEED, 0);
 GO
