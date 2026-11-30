@@ -1,18 +1,12 @@
 /*
-   DATA ENGINEERING COURSE - PROJECT 2
-   GemoGo: Designing a Data Warehouse for Food Delivery
-   GemoGoDW: Step 4 (create the empty warehouse) and Step 5 (queries)
-
    Group members:
       Lizi Makharadze
       Ana Maisuradze
       Andria Beridze
       Luka Akirtava
- */
+*/
 
--- =====================================================================
 -- STEP 4: CREATE THE EMPTY WAREHOUSE
--- =====================================================================
 USE master;
 GO
 IF DB_ID('GemoGoDW') IS NOT NULL
@@ -30,20 +24,16 @@ GO
 CREATE SCHEMA fact;
 GO
 
--- Filtered indexes need QUOTED_IDENTIFIER ON. SSMS already uses it;
--- it is set here so that the script also runs from sqlcmd.
+-- Needed for the filtered indexes when the script is run from sqlcmd
 SET QUOTED_IDENTIFIER ON;
 GO
 
--- ---------------------------------------------------------------------
--- 4.1  Dimensions
--- ---------------------------------------------------------------------
+-- 4.1 Dimensions
 
--- dim.Date: the columns and data types of Lecture N6. One table, six roles:
--- OrderDate in fact.OrderLine; Placed, Accepted, PickedUp, Delivered and
--- Cancelled in fact.OrderDelivery.
+-- dim.Date: one table, six roles (OrderDate; Placed, Accepted, PickedUp,
+-- Delivered, Cancelled)
 CREATE TABLE dim.[Date] (
-    DateKey     INT          NOT NULL,   -- yyyymmdd; -1 and -2 are the special rows
+    DateKey     INT          NOT NULL,   -- yyyymmdd, -1 and -2 = special rows
     FullDate    DATE         NULL,       -- NULL only in the special rows
     [Year]      SMALLINT     NOT NULL,
     Quarter     TINYINT      NOT NULL,
@@ -52,21 +42,20 @@ CREATE TABLE dim.[Date] (
     DayOfWeek   NVARCHAR(20) NOT NULL,
     IsWeekend   BIT          NOT NULL,
     IsHoliday   BIT          NOT NULL,
-    HolidayName NVARCHAR(50) NULL,       -- NULL = the day is not a holiday
+    HolidayName NVARCHAR(50) NULL,
     CONSTRAINT PK_Date PRIMARY KEY (DateKey),
     CONSTRAINT CK_Date_FullDate CHECK (FullDate IS NOT NULL OR DateKey < 0)
 );
 
--- dim.Customer: type 2 for City, Region and Segment (Q3, Q9).
--- Name, e-mail and phone are not loaded.
+-- dim.Customer: type 2 for City, Region, Segment. Name, e-mail and phone
+-- are not loaded (personal data).
 CREATE TABLE dim.Customer (
-    CustomerKey    INT IDENTITY(1,1) NOT NULL,   -- surrogate key, one per version
+    CustomerKey    INT IDENTITY(1,1) NOT NULL,
     CustomerID     INT          NOT NULL,        -- business key
     City           NVARCHAR(50) NOT NULL,        -- type 2
     Region         NVARCHAR(50) NOT NULL,        -- type 2
-    Segment        NVARCHAR(10) NOT NULL,        -- type 2: Regular / VIP
-    RegisteredDate DATE         NULL,            -- type 0; NULL only in the -1 row
-    -- type 2 housekeeping
+    Segment        NVARCHAR(10) NOT NULL,        -- type 2
+    RegisteredDate DATE         NULL,            -- type 0, NULL only in the -1 row
     ValidFrom      DATE         NOT NULL,
     ValidTo        DATE         NOT NULL DEFAULT '9999-12-31',
     IsCurrent      BIT          NOT NULL DEFAULT 1,
@@ -75,24 +64,22 @@ CREATE TABLE dim.Customer (
     CONSTRAINT CK_Customer_Validity CHECK (ValidTo >= ValidFrom)
 );
 
--- At most one current row per customer
 CREATE UNIQUE INDEX UX_Customer_Current
     ON dim.Customer (CustomerID)
     WHERE IsCurrent = 1;
 
--- dim.Restaurant: type 2 because of CommissionRate, so that Q5 finds the
--- rate that was valid on the order date. The other attributes are type 1.
+-- dim.Restaurant: CommissionRate is type 2 (Q5 needs the rate on the
+-- order date), the other attributes are type 1.
 CREATE TABLE dim.Restaurant (
-    RestaurantKey  INT IDENTITY(1,1) NOT NULL,   -- surrogate key, one per version
+    RestaurantKey  INT IDENTITY(1,1) NOT NULL,
     RestaurantID   INT           NOT NULL,       -- business key
     RestaurantName NVARCHAR(100) NOT NULL,       -- type 1
     CuisineType    NVARCHAR(30)  NOT NULL,       -- type 1
     City           NVARCHAR(50)  NOT NULL,       -- type 1
     Region         NVARCHAR(50)  NOT NULL,       -- type 1
-    CommissionRate DECIMAL(4,3)  NOT NULL,       -- type 2; 0.150 = 15% of food sales
+    CommissionRate DECIMAL(4,3)  NOT NULL,       -- type 2, 0.150 = 15%
     IsActive       BIT           NOT NULL,       -- type 1
-    JoinedDate     DATE          NULL,           -- type 0; NULL only in the -1 row
-    -- type 2 housekeeping
+    JoinedDate     DATE          NULL,           -- type 0, NULL only in the -1 row
     ValidFrom      DATE          NOT NULL,
     ValidTo        DATE          NOT NULL DEFAULT '9999-12-31',
     IsCurrent      BIT           NOT NULL DEFAULT 1,
@@ -101,18 +88,16 @@ CREATE TABLE dim.Restaurant (
     CONSTRAINT CK_Restaurant_Validity CHECK (ValidTo >= ValidFrom)
 );
 
--- At most one current row per restaurant
 CREATE UNIQUE INDEX UX_Restaurant_Current
     ON dim.Restaurant (RestaurantID)
     WHERE IsCurrent = 1;
 
--- dim.MenuItem: type 1, one row per menu item (no versions). CurrentPrice is
--- today's menu price; the price at the moment of the sale is kept in
--- fact.OrderLine.UnitPrice.
+-- dim.MenuItem: type 1, no versions. The price paid is in
+-- fact.OrderLine.UnitPrice; CurrentPrice is only today's menu price.
 CREATE TABLE dim.MenuItem (
-    MenuItemKey  INT IDENTITY(1,1) NOT NULL,     -- surrogate key
+    MenuItemKey  INT IDENTITY(1,1) NOT NULL,
     MenuItemID   INT           NOT NULL,         -- business key
-    RestaurantID INT           NOT NULL,         -- type 0; source ID of the item's restaurant
+    RestaurantID INT           NOT NULL,         -- type 0
     ItemName     NVARCHAR(100) NOT NULL,         -- type 1
     Category     NVARCHAR(30)  NOT NULL,         -- type 1
     CurrentPrice DECIMAL(10,2) NOT NULL,         -- type 1
@@ -121,14 +106,13 @@ CREATE TABLE dim.MenuItem (
     CONSTRAINT UQ_MenuItem_MenuItemID UNIQUE (MenuItemID)
 );
 
--- dim.Courier: type 2 for VehicleType (Q4). No courier name is loaded.
+-- dim.Courier: type 2 for VehicleType. Courier name is not loaded.
 CREATE TABLE dim.Courier (
-    CourierKey  INT IDENTITY(1,1) NOT NULL,      -- surrogate key, one per version
+    CourierKey  INT IDENTITY(1,1) NOT NULL,
     CourierID   INT          NOT NULL,           -- business key
-    VehicleType NVARCHAR(10) NOT NULL,           -- type 2: Bike / Scooter / Car
+    VehicleType NVARCHAR(10) NOT NULL,           -- type 2
     City        NVARCHAR(50) NOT NULL,           -- type 1
-    HiredDate   DATE         NULL,               -- type 0; NULL only in the -1 and -2 rows
-    -- type 2 housekeeping
+    HiredDate   DATE         NULL,               -- type 0, NULL only in the -1 and -2 rows
     ValidFrom   DATE         NOT NULL,
     ValidTo     DATE         NOT NULL DEFAULT '9999-12-31',
     IsCurrent   BIT          NOT NULL DEFAULT 1,
@@ -137,15 +121,14 @@ CREATE TABLE dim.Courier (
     CONSTRAINT CK_Courier_Validity CHECK (ValidTo >= ValidFrom)
 );
 
--- At most one current row per courier
 CREATE UNIQUE INDEX UX_Courier_Current
     ON dim.Courier (CourierID)
     WHERE IsCurrent = 1;
 
--- dim.OrderFlags: junk dimension, one row per combination of the three flags.
--- The flags are NVARCHAR(10) so that the -1 row can say 'Unknown'.
+-- dim.OrderFlags: junk dimension, one row per combination of the flags.
+-- Text instead of BIT so that the -1 row can say 'Unknown'.
 CREATE TABLE dim.OrderFlags (
-    OrderFlagsKey INT          NOT NULL,         -- fixed values 1, 2, 3, ...; -1 = Unknown
+    OrderFlagsKey INT          NOT NULL,         -- 1..8, -1 = Unknown
     PaymentMethod NVARCHAR(10) NOT NULL,         -- Card / Cash
     HasPromo      NVARCHAR(10) NOT NULL,         -- Yes / No
     IsScheduled   NVARCHAR(10) NOT NULL,         -- Yes / No
@@ -154,25 +137,22 @@ CREATE TABLE dim.OrderFlags (
 );
 GO
 
--- ---------------------------------------------------------------------
--- 4.2  Facts
--- ---------------------------------------------------------------------
+-- 4.2 Facts
 
--- fact.OrderLine: transaction fact. Grain: one menu item on one order
--- (one row of dbo.OrderItems).
+-- fact.OrderLine: transaction fact, one row per menu item on an order
 CREATE TABLE fact.OrderLine (
-    OrderID        INT           NOT NULL,       -- degenerate dimension
-    LineNumber     TINYINT       NOT NULL,       -- degenerate dimension
+    OrderID        INT           NOT NULL,       -- degenerate
+    LineNumber     TINYINT       NOT NULL,       -- degenerate
     OrderDateKey   INT           NOT NULL,       -- date of PlacedAt
-    CustomerKey    INT           NOT NULL,       -- customer version valid on the order date
-    RestaurantKey  INT           NOT NULL,       -- restaurant version valid on the order date
+    CustomerKey    INT           NOT NULL,       -- version valid on the order date
+    RestaurantKey  INT           NOT NULL,       -- version valid on the order date
     MenuItemKey    INT           NOT NULL,
     OrderFlagsKey  INT           NOT NULL,
     Quantity       INT           NOT NULL,       -- additive
-    UnitPrice      DECIMAL(10,2) NOT NULL,       -- non-additive: price at the moment of the sale
-    GrossAmount    DECIMAL(10,2) NOT NULL,       -- additive: Quantity x UnitPrice
+    UnitPrice      DECIMAL(10,2) NOT NULL,       -- non-additive, price at the sale
+    GrossAmount    DECIMAL(10,2) NOT NULL,       -- additive, Quantity x UnitPrice
     DiscountAmount DECIMAL(10,2) NOT NULL,       -- additive
-    NetAmount      DECIMAL(10,2) NOT NULL,       -- additive: GrossAmount - DiscountAmount
+    NetAmount      DECIMAL(10,2) NOT NULL,       -- additive, GrossAmount - DiscountAmount
     CONSTRAINT PK_OrderLine PRIMARY KEY (OrderID, LineNumber),
     CONSTRAINT FK_OrderLine_OrderDate
         FOREIGN KEY (OrderDateKey) REFERENCES dim.[Date] (DateKey),
@@ -186,30 +166,29 @@ CREATE TABLE fact.OrderLine (
         FOREIGN KEY (OrderFlagsKey) REFERENCES dim.OrderFlags (OrderFlagsKey)
 );
 
--- fact.OrderDelivery: accumulating snapshot. Grain: one order. The row is
--- updated as the order moves from Placed to Delivered or Cancelled.
--- A stage date that has not happened yet is -1; one that can never happen is -2.
+-- fact.OrderDelivery: accumulating snapshot, one row per order, updated
+-- at every stage. Stage date not reached yet = -1, never possible = -2.
 CREATE TABLE fact.OrderDelivery (
-    OrderID          INT           NOT NULL,     -- degenerate dimension
-    PlacedDateKey    INT           NOT NULL,     -- role: Placed
-    AcceptedDateKey  INT           NOT NULL,     -- role: Accepted
-    PickedUpDateKey  INT           NOT NULL,     -- role: PickedUp
-    DeliveredDateKey INT           NOT NULL,     -- role: Delivered
-    CancelledDateKey INT           NOT NULL,     -- role: Cancelled
+    OrderID          INT           NOT NULL,     -- degenerate
+    PlacedDateKey    INT           NOT NULL,
+    AcceptedDateKey  INT           NOT NULL,
+    PickedUpDateKey  INT           NOT NULL,
+    DeliveredDateKey INT           NOT NULL,
+    CancelledDateKey INT           NOT NULL,
     CustomerKey      INT           NOT NULL,
     RestaurantKey    INT           NOT NULL,
-    CourierKey       INT           NOT NULL,     -- -1 = no courier yet, -2 = never one
+    CourierKey       INT           NOT NULL,     -- -1 = not assigned yet, -2 = never
     OrderFlagsKey    INT           NOT NULL,
-    OrderStatus      NVARCHAR(12)  NOT NULL,     -- degenerate dimension
+    OrderStatus      NVARCHAR(12)  NOT NULL,     -- degenerate
     ItemCount        INT           NOT NULL,     -- additive
-    FoodAmount       DECIMAL(10,2) NOT NULL,     -- additive: sum of NetAmount of the order's lines
+    FoodAmount       DECIMAL(10,2) NOT NULL,     -- additive, sum of NetAmount
     DeliveryFee      DECIMAL(10,2) NOT NULL,     -- additive
     TipAmount        DECIMAL(10,2) NOT NULL,     -- additive
-    MinutesToAccept  INT           NULL,         -- NULL until the stage has happened
-    MinutesToPickUp  INT           NULL,         -- NULL until the stage has happened
-    MinutesToDeliver INT           NULL,         -- PlacedAt to DeliveredAt; NULL until delivered
-    RestaurantStars  INT           NULL,         -- NULL = the customer has not rated the order
-    CourierStars     INT           NULL,         -- NULL = the customer has not rated the courier
+    MinutesToAccept  INT           NULL,         -- non-additive, NULL until accepted
+    MinutesToPickUp  INT           NULL,         -- non-additive, NULL until picked up
+    MinutesToDeliver INT           NULL,         -- non-additive, PlacedAt -> DeliveredAt
+    RestaurantStars  INT           NULL,         -- non-additive, NULL = not rated
+    CourierStars     INT           NULL,         -- non-additive, NULL = not rated
     CONSTRAINT PK_OrderDelivery PRIMARY KEY (OrderID),
     CONSTRAINT FK_OrderDelivery_PlacedDate
         FOREIGN KEY (PlacedDateKey) REFERENCES dim.[Date] (DateKey),
@@ -232,14 +211,11 @@ CREATE TABLE fact.OrderDelivery (
 );
 GO
 
--- ---------------------------------------------------------------------
--- 4.3  dim.Date: every day from 2025-01-01 to 2027-12-31
--- ---------------------------------------------------------------------
+-- 4.3 dim.Date: 2025-01-01 to 2027-12-31
 
--- One set-based INSERT ... SELECT over a number table 0 .. 1094 (1095 days).
--- 1 January 1900 was a Monday, so WeekdayNo is 0 on Mondays and 5 or 6 on
--- weekends. The names come from fixed lists. Nothing here depends on the
--- language or DATEFIRST setting of the server.
+-- 1 January 1900 was a Monday, so WeekdayNo 0 = Monday, 5/6 = weekend.
+-- Names come from fixed lists, so the result does not depend on the
+-- server language or DATEFIRST.
 WITH Numbers AS (
     SELECT TOP (1095)
            CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS INT) AS n
@@ -268,21 +244,15 @@ SELECT YEAR(FullDate) * 10000 + MONTH(FullDate) * 100 + DAY(FullDate),
        NULL
 FROM   DateList;
 
--- Special rows: numbers 0, FullDate NULL.
---   -1 = Unknown: we should know the date but do not, or the stage has not
---        happened yet (DeliveredDateKey of order 5028, which is on its way).
---   -2 = Not applicable: the date can never exist for this row
---        (DeliveredDateKey of order 5009, which was cancelled).
--- dim.Date therefore has 1095 days + 2 special rows = 1097 rows.
+-- Special rows. -2 is needed for stage dates that can never happen
+-- (DeliveredDateKey of cancelled order 5009), so the table has
+-- 1095 + 2 = 1097 rows.
 INSERT INTO dim.[Date] (DateKey, FullDate, [Year], Quarter, [Month], MonthName,
                         DayOfWeek, IsWeekend, IsHoliday, HolidayName)
-VALUES (-1, NULL, 0, 0, 0, N'Unknown', N'Unknown', 0, 0, N'Unknown');
+VALUES (-1, NULL, 0, 0, 0, N'Unknown', N'Unknown', 0, 0, N'Unknown'),
+       (-2, NULL, 0, 0, 0, N'N/A',     N'N/A',     0, 0, N'N/A');
 
-INSERT INTO dim.[Date] (DateKey, FullDate, [Year], Quarter, [Month], MonthName,
-                        DayOfWeek, IsWeekend, IsHoliday, HolidayName)
-VALUES (-2, NULL, 0, 0, 0, N'N/A', N'N/A', 0, 0, N'N/A');
-
--- Public holidays of Georgia, 2026 (the other years stay 0)
+-- Public holidays of Georgia, 2026
 UPDATE d
 SET    d.IsHoliday   = 1,
        d.HolidayName = h.HolidayName
@@ -309,11 +279,9 @@ JOIN  (VALUES (20260101, N'New Year'),
       ON h.DateKey = d.DateKey;
 GO
 
--- ---------------------------------------------------------------------
--- 4.4  dim.OrderFlags: every combination, 2 x 2 x 2 = 8 rows
--- ---------------------------------------------------------------------
+-- 4.4 dim.OrderFlags: 2 x 2 x 2 = 8 rows + Unknown
 
--- Keys 1 to 8 in the order of Lecture N6: 1 = Card / No / No ... 8 = Cash / Yes / Yes
+-- 1 = Card/No/No, 2 = Card/No/Yes, ... 8 = Cash/Yes/Yes
 INSERT INTO dim.OrderFlags (OrderFlagsKey, PaymentMethod, HasPromo, IsScheduled)
 SELECT ROW_NUMBER() OVER (ORDER BY p.SortNo, h.SortNo, s.SortNo),
        p.PaymentMethod,
@@ -323,19 +291,14 @@ FROM       (VALUES (1, N'Card'), (2, N'Cash')) AS p (SortNo, PaymentMethod)
 CROSS JOIN (VALUES (1, N'No'),   (2, N'Yes'))  AS h (SortNo, HasPromo)
 CROSS JOIN (VALUES (1, N'No'),   (2, N'Yes'))  AS s (SortNo, IsScheduled);
 
--- Special row: -1 = Unknown
 INSERT INTO dim.OrderFlags (OrderFlagsKey, PaymentMethod, HasPromo, IsScheduled)
 VALUES (-1, N'Unknown', N'Unknown', N'Unknown');
 GO
 
--- ---------------------------------------------------------------------
--- 4.5  Special rows of the IDENTITY dimensions (as in Lab 7)
--- ---------------------------------------------------------------------
--- The fixed keys need IDENTITY_INSERT. DBCC CHECKIDENT then resets the
--- counter, so that the first key generated in Project 3 is 1.
--- The date attributes of the special rows are NULL, as BirthDate in Lab 7.
+-- 4.5 Special rows of the IDENTITY dimensions (as in Lab 7)
+-- RESEED 0 so that the first key generated in Project 3 is 1.
 
--- dim.Customer: -1 = Unknown (an order whose customer is not in the dimension)
+-- dim.Customer: -1 = Unknown
 SET IDENTITY_INSERT dim.Customer ON;
 INSERT INTO dim.Customer (CustomerKey, CustomerID, City, Region, Segment, RegisteredDate,
                           ValidFrom, ValidTo, IsCurrent)
@@ -360,11 +323,8 @@ VALUES (-1, -1, -1, N'Unknown', N'Unknown', 0, 0);
 SET IDENTITY_INSERT dim.MenuItem OFF;
 DBCC CHECKIDENT ('dim.MenuItem', RESEED, 0);
 
--- dim.Courier:
---   -1 = Unknown: a courier will come but is not known yet
---        (order 5030: placed, not yet accepted)
---   -2 = Not applicable: there will never be a courier
---        (order 5005: cancelled before a courier was assigned)
+-- dim.Courier: -1 = not known yet (order 5030),
+--              -2 = there will never be a courier (order 5005)
 SET IDENTITY_INSERT dim.Courier ON;
 INSERT INTO dim.Courier (CourierKey, CourierID, VehicleType, City, HiredDate,
                          ValidFrom, ValidTo, IsCurrent)
@@ -374,9 +334,98 @@ SET IDENTITY_INSERT dim.Courier OFF;
 DBCC CHECKIDENT ('dim.Courier', RESEED, 0);
 GO
 
--- No other data is loaded here: Project 3 loads the rest.
+-- No other data: Project 3 loads the rest.
 
--- =====================================================================
 -- STEP 5: QUERIES
--- =====================================================================
--- Q3, Q4, Q6, Q8 and one query of our choice go here.
+USE GemoGoDW;
+GO
+
+-- Q3. Food sales (after discounts) by customer segment, as it was on the
+-- order date.
+-- History: AS IT WAS. CustomerKey points to the customer version valid on
+-- the order date, so Nino's January order stays Regular after she became
+-- VIP in May. Only delivered orders count as sales.
+SELECT   c.Segment,
+         COUNT(DISTINCT ol.OrderID) AS Orders,
+         SUM(ol.NetAmount)          AS FoodSales
+FROM     fact.OrderLine     AS ol
+JOIN     dim.Customer       AS c  ON c.CustomerKey = ol.CustomerKey
+JOIN     fact.OrderDelivery AS od ON od.OrderID    = ol.OrderID
+WHERE    od.OrderStatus = N'Delivered'
+GROUP BY c.Segment
+ORDER BY c.Segment;
+GO
+
+-- Q4. Average delivery time in minutes (placed -> delivered) by city and
+-- courier vehicle type.
+-- History: AS IT WAS for VehicleType (CourierKey points to the version
+-- valid on the order date, so courier 1's May deliveries stay Bike);
+-- City is the courier's city as it is now (type 1).
+-- Orders without a delivery time (MinutesToDeliver NULL) are left out.
+SELECT   co.City,
+         co.VehicleType,
+         COUNT(*)                                       AS DeliveredOrders,
+         AVG(CAST(od.MinutesToDeliver AS DECIMAL(10,2))) AS AvgMinutesToDeliver
+FROM     fact.OrderDelivery AS od
+JOIN     dim.Courier        AS co ON co.CourierKey = od.CourierKey
+WHERE    od.MinutesToDeliver IS NOT NULL
+GROUP BY co.City, co.VehicleType
+ORDER BY co.City, co.VehicleType;
+GO
+
+-- Q6. Number of orders and delivery fees on weekends, on public holidays
+-- and on other days (by the date the order was placed).
+-- History: AS IT IS NOW. dim.Date does not change.
+-- Each order is counted once: a holiday that falls on a weekend
+-- (12 April 2026) counts as a holiday.
+SELECT   t.DayType,
+         COUNT(*)            AS Orders,
+         SUM(od.DeliveryFee) AS DeliveryFees
+FROM     fact.OrderDelivery AS od
+JOIN     dim.[Date]         AS d ON d.DateKey = od.PlacedDateKey
+CROSS APPLY (SELECT CASE WHEN d.IsHoliday = 1 THEN N'Public holiday'
+                         WHEN d.IsWeekend = 1 THEN N'Weekend'
+                         ELSE N'Other day'
+                    END) AS t (DayType)
+GROUP BY t.DayType
+ORDER BY t.DayType;
+GO
+
+-- Q8. Cancelled orders by stage: cancelled before the restaurant accepted,
+-- or after.
+-- History: AS IT IS NOW. Only the fact row is needed.
+-- AcceptedDateKey = -2: the order was never accepted (before acceptance);
+-- a real date (> 0): the restaurant had accepted it (after acceptance).
+SELECT   t.CancelStage,
+         COUNT(*) AS CancelledOrders
+FROM     fact.OrderDelivery AS od
+CROSS APPLY (SELECT CASE WHEN od.AcceptedDateKey = -2 THEN N'Before acceptance'
+                         WHEN od.AcceptedDateKey > 0  THEN N'After acceptance'
+                         ELSE N'Unknown'
+                    END) AS t (CancelStage)
+WHERE    od.OrderStatus = N'Cancelled'
+GROUP BY t.CancelStage
+ORDER BY t.CancelStage;
+GO
+
+-- Q5 (our choice). Commission earned by GemoGo per restaurant per month:
+-- food sales x the commission rate valid on the order date.
+-- History: AS IT WAS. RestaurantKey points to the restaurant version valid
+-- on the order date, so Pizza Roma's orders before 1 July 2026 use 15%
+-- and later orders use 18%. Grouping by RestaurantID puts all versions of one
+-- restaurant in one row per month. Only delivered orders count.
+SELECT   r.RestaurantID,
+         r.RestaurantName,
+         d.[Year],
+         d.[Month],
+         d.MonthName,
+         SUM(ol.NetAmount)                                   AS FoodSales,
+         CAST(SUM(ol.NetAmount * r.CommissionRate) AS DECIMAL(10,2)) AS Commission
+FROM     fact.OrderLine     AS ol
+JOIN     dim.Restaurant     AS r  ON r.RestaurantKey = ol.RestaurantKey
+JOIN     dim.[Date]         AS d  ON d.DateKey       = ol.OrderDateKey
+JOIN     fact.OrderDelivery AS od ON od.OrderID      = ol.OrderID
+WHERE    od.OrderStatus = N'Delivered'
+GROUP BY r.RestaurantID, r.RestaurantName, d.[Year], d.[Month], d.MonthName
+ORDER BY d.[Year], d.[Month], r.RestaurantID;
+GO
