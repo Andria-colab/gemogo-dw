@@ -1387,3 +1387,663 @@ BEGIN
     END CATCH;
 END;
 GO
+-- STEP 3
+USE GemoGoDW;
+GO
+
+-- fact.OrderLine
+-- one row per row of OrderItems
+-- lines do not change after the order is placed, so only new lines are inserted
+CREATE OR ALTER PROCEDURE etl.usp_LoadFactOrderLine
+    @LoadDate DATE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @LogID INT;
+    DECLARE @RowsRead INT = 0;
+    DECLARE @RowsInserted INT = 0;
+    DECLARE @RowsRejected INT = 0;
+    DECLARE @StartedAt DATETIME2(0) = SYSDATETIME();
+
+    INSERT INTO etl.LoadLog (LoadDate, StepName, StartedAt, Status)
+    VALUES (@LoadDate, N'fact.OrderLine', @StartedAt, N'Running');
+
+    SET @LogID = SCOPE_IDENTITY();
+
+    BEGIN TRY
+        -- loading all or nothing
+        BEGIN TRANSACTION;
+
+        DROP TABLE IF EXISTS #Lines;
+        DROP TABLE IF EXISTS #Keys;
+        DROP TABLE IF EXISTS #Issues;
+
+        CREATE TABLE #Issues (
+            SourceTable SYSNAME NOT NULL,
+            SourceKey   NVARCHAR(50) NOT NULL,
+            Reason      NVARCHAR(200) NOT NULL,
+            Action      NVARCHAR(10) NOT NULL
+        );
+
+        SELECT @RowsRead = COUNT(*)
+        FROM stg.OrderItems;
+
+        -- converting and validating first, keys are looked up after
+        SELECT oi.OrderID,
+               oi.LineNumber,
+               oi.MenuItemID,
+               oi.Quantity,
+               oi.UnitPrice,
+               oi.DiscountAmount AS SourceDiscount,
+               CASE WHEN oi.DiscountAmount IS NULL OR oi.DiscountAmount < 0
+                    THEN CAST(0 AS DECIMAL(8,2))
+                    ELSE oi.DiscountAmount
+               END AS DiscountAmount,
+               o.CustomerID,
+               o.RestaurantID,
+               CAST(o.PlacedAt AS DATE) AS OrderDate,
+               LTRIM(RTRIM(o.PaymentMethod)) AS PaymentMethod,
+               CASE WHEN NULLIF(LTRIM(RTRIM(o.PromoCode)), N'') IS NULL
+                    THEN N'No' ELSE N'Yes' END AS HasPromo,
+               CASE o.IsScheduled WHEN 1 THEN N'Yes' WHEN 0 THEN N'No' END AS IsScheduled,
+               CONCAT(oi.OrderID, N'/', oi.LineNumber) AS SourceKey,
+               CASE
+                   WHEN oi.OrderID IS NULL OR oi.LineNumber IS NULL
+                       THEN N'OrderID or LineNumber is missing'
+                   WHEN oi.CopyNo > 1
+                       THEN N'Same OrderID and LineNumber appears more than once'
+                   WHEN o.OrderID IS NULL
+                       THEN N'Order is not in Orders'
+                   WHEN o.PlacedAt IS NULL
+                       THEN N'PlacedAt of the order is missing'
+                   WHEN oi.Quantity IS NULL OR oi.Quantity <= 0
+                       THEN CONCAT(N'Quantity is ',
+                                   COALESCE(CONVERT(NVARCHAR(20), oi.Quantity), N'NULL'),
+                                   N', nothing was sold')
+                   WHEN oi.UnitPrice IS NULL OR oi.UnitPrice < 0
+                       THEN N'UnitPrice is missing or negative'
+               END AS RejectReason
+        INTO #Lines
+        FROM (
+            SELECT s.*,
+                   ROW_NUMBER() OVER (PARTITION BY s.OrderID, s.LineNumber
+                                      ORDER BY (SELECT NULL)) AS CopyNo
+            FROM stg.OrderItems AS s
+        ) AS oi
+        LEFT JOIN stg.Orders AS o
+          ON o.OrderID = oi.OrderID;
+
+        INSERT INTO #Issues (SourceTable, SourceKey, Reason, Action)
+        SELECT N'OrderItems', l.SourceKey, l.RejectReason, N'Rejected'
+        FROM #Lines AS l
+        WHERE l.RejectReason IS NOT NULL;
+
+        INSERT INTO #Issues (SourceTable, SourceKey, Reason, Action)
+        SELECT N'OrderItems', l.SourceKey,
+               CONCAT(N'DiscountAmount ',
+                      COALESCE(CONVERT(NVARCHAR(20), l.SourceDiscount), N'NULL'),
+                      N' set to 0'),
+               N'Defaulted'
+        FROM #Lines AS l
+        WHERE l.RejectReason IS NULL
+          AND (l.SourceDiscount IS NULL OR l.SourceDiscount < 0);
+
+        -- loaded as it is, NetAmount of this line will be negative
+        INSERT INTO #Issues (SourceTable, SourceKey, Reason, Action)
+        SELECT N'OrderItems', l.SourceKey,
+               N'DiscountAmount is larger than Quantity x UnitPrice',
+               N'Flagged'
+        FROM #Lines AS l
+        WHERE l.RejectReason IS NULL
+          AND l.DiscountAmount > l.Quantity * l.UnitPrice;
+
+        -- keys "as it was": the version valid on the order date
+        SELECT l.OrderID,
+               l.LineNumber,
+               l.SourceKey,
+               l.RestaurantID,
+               l.Quantity,
+               l.UnitPrice,
+               l.DiscountAmount,
+               d.DateKey,
+               c.CustomerKey,
+               r.RestaurantKey,
+               m.MenuItemKey,
+               m.RestaurantID AS ItemRestaurantID,
+               f.OrderFlagsKey
+        INTO #Keys
+        FROM #Lines AS l
+        LEFT JOIN dim.[Date] AS d
+          ON d.FullDate = l.OrderDate
+        LEFT JOIN dim.Customer AS c
+          ON c.CustomerID = l.CustomerID
+         AND l.OrderDate BETWEEN c.ValidFrom AND c.ValidTo
+        LEFT JOIN dim.Restaurant AS r
+          ON r.RestaurantID = l.RestaurantID
+         AND l.OrderDate BETWEEN r.ValidFrom AND r.ValidTo
+        LEFT JOIN dim.MenuItem AS m
+          ON m.MenuItemID = l.MenuItemID
+        LEFT JOIN dim.OrderFlags AS f
+          ON f.PaymentMethod = l.PaymentMethod
+         AND f.HasPromo = l.HasPromo
+         AND f.IsScheduled = l.IsScheduled
+        WHERE l.RejectReason IS NULL;
+
+        -- a key that is not found gets -1
+        INSERT INTO #Issues (SourceTable, SourceKey, Reason, Action)
+        SELECT N'OrderItems', k.SourceKey, x.Reason, N'Defaulted'
+        FROM #Keys AS k
+        CROSS APPLY (VALUES
+            (CASE WHEN k.DateKey IS NULL
+                  THEN N'Order date is not in dim.Date, OrderDateKey set to -1' END),
+            (CASE WHEN k.CustomerKey IS NULL
+                  THEN N'No customer version on the order date, CustomerKey set to -1' END),
+            (CASE WHEN k.RestaurantKey IS NULL
+                  THEN N'No restaurant version on the order date, RestaurantKey set to -1' END),
+            (CASE WHEN k.MenuItemKey IS NULL
+                  THEN N'Menu item not found, MenuItemKey set to -1' END),
+            (CASE WHEN k.OrderFlagsKey IS NULL
+                  THEN N'Unknown payment method or flags, OrderFlagsKey set to -1' END)
+        ) AS x (Reason)
+        WHERE x.Reason IS NOT NULL;
+
+        INSERT INTO #Issues (SourceTable, SourceKey, Reason, Action)
+        SELECT N'OrderItems', k.SourceKey,
+               N'Menu item belongs to another restaurant than the order',
+               N'Flagged'
+        FROM #Keys AS k
+        WHERE k.ItemRestaurantID <> k.RestaurantID;
+
+        -- each problem is logged only once, whatever night it was found
+        INSERT INTO etl.RejectedRows (LoadDate, SourceTable, SourceKey, Reason, Action)
+        SELECT DISTINCT @LoadDate, i.SourceTable, i.SourceKey, i.Reason, i.Action
+        FROM #Issues AS i
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM etl.RejectedRows AS rr
+            WHERE rr.SourceTable = i.SourceTable
+              AND rr.SourceKey = i.SourceKey
+              AND rr.Reason = i.Reason
+              AND rr.Action = i.Action
+        );
+
+        -- lines read tonight that are not loaded
+        SELECT @RowsRejected = COUNT(*)
+        FROM #Lines
+        WHERE RejectReason IS NOT NULL;
+
+        INSERT INTO fact.OrderLine
+            (OrderID, LineNumber, OrderDateKey, CustomerKey, RestaurantKey,
+             MenuItemKey, OrderFlagsKey, Quantity, UnitPrice,
+             GrossAmount, DiscountAmount, NetAmount)
+        SELECT k.OrderID,
+               k.LineNumber,
+               ISNULL(k.DateKey, -1),
+               ISNULL(k.CustomerKey, -1),
+               ISNULL(k.RestaurantKey, -1),
+               ISNULL(k.MenuItemKey, -1),
+               ISNULL(k.OrderFlagsKey, -1),
+               k.Quantity,
+               k.UnitPrice,
+               k.Quantity * k.UnitPrice,
+               k.DiscountAmount,
+               k.Quantity * k.UnitPrice - k.DiscountAmount
+        FROM #Keys AS k
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM fact.OrderLine AS f
+            WHERE f.OrderID = k.OrderID
+              AND f.LineNumber = k.LineNumber
+        );
+
+        SET @RowsInserted = @@ROWCOUNT;
+
+        COMMIT TRANSACTION;
+
+        UPDATE etl.LoadLog
+        SET FinishedAt = SYSDATETIME(),
+            Status = N'Succeeded',
+            RowsRead = @RowsRead,
+            RowsInserted = @RowsInserted,
+            RowsUpdated = 0,
+            RowsRejected = @RowsRejected
+        WHERE LogID = @LogID;
+    END TRY
+
+    BEGIN CATCH
+        -- rolling back first, then saving error
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+
+        UPDATE etl.LoadLog
+        SET FinishedAt = SYSDATETIME(),
+            Status = N'Failed',
+            RowsRead = @RowsRead,
+            RowsInserted = @RowsInserted,
+            RowsUpdated = 0,
+            RowsRejected = @RowsRejected,
+            ErrorMessage = ERROR_MESSAGE()
+        WHERE LogID = @LogID;
+
+        THROW;
+    END CATCH;
+END;
+GO
+
+
+-- fact.OrderDelivery
+-- accumulating snapshot, one row per order
+-- new orders are inserted, changed orders are updated, unchanged orders are not touched
+-- must run after fact.OrderLine, ItemCount and FoodAmount come from the loaded lines
+CREATE OR ALTER PROCEDURE etl.usp_LoadFactOrderDelivery
+    @LoadDate DATE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @LogID INT;
+    DECLARE @RowsRead INT = 0;
+    DECLARE @RowsInserted INT = 0;
+    DECLARE @RowsUpdated INT = 0;
+    DECLARE @RowsRejected INT = 0;
+    DECLARE @StartedAt DATETIME2(0) = SYSDATETIME();
+
+    INSERT INTO etl.LoadLog (LoadDate, StepName, StartedAt, Status)
+    VALUES (@LoadDate, N'fact.OrderDelivery', @StartedAt, N'Running');
+
+    SET @LogID = SCOPE_IDENTITY();
+
+    BEGIN TRY
+        -- loading all or nothing
+        BEGIN TRANSACTION;
+
+        DROP TABLE IF EXISTS #Phones;
+        DROP TABLE IF EXISTS #Orders;
+        DROP TABLE IF EXISTS #Delivery;
+        DROP TABLE IF EXISTS #Issues;
+
+        CREATE TABLE #Issues (
+            SourceTable SYSNAME NOT NULL,
+            SourceKey   NVARCHAR(50) NOT NULL,
+            Reason      NVARCHAR(200) NOT NULL,
+            Action      NVARCHAR(10) NOT NULL
+        );
+
+        SELECT @RowsRead = COUNT(*)
+        FROM stg.Orders;
+
+        -- customer findings of project 2 are checked here, because Q9 counts customers from this fact
+        -- phone is not loaded, it is fixed in staging only so customers can be compared
+        SELECT c.CustomerID,
+               c.Phone AS OldPhone,
+               p.Phone AS NewPhone
+        INTO #Phones
+        FROM stg.Customers AS c
+        CROSS APPLY (
+            SELECT REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                       c.Phone, N' ', N''), N'-', N''), N'+', N''), N'(', N''), N')', N'') AS Digits
+        ) AS d
+        CROSS APPLY (
+            SELECT CASE WHEN LEN(d.Digits) = 12 AND LEFT(d.Digits, 3) = N'995'
+                        THEN STUFF(d.Digits, 1, 3, N'')
+                        ELSE d.Digits
+                   END AS Phone
+        ) AS p
+        WHERE c.Phone IS NOT NULL
+          AND c.Phone <> p.Phone;
+
+        INSERT INTO #Issues (SourceTable, SourceKey, Reason, Action)
+        SELECT N'Customers', CONVERT(NVARCHAR(50), ph.CustomerID),
+               CONCAT(N'Phone "', ph.OldPhone, N'" changed to "', ph.NewPhone, N'" in staging'),
+               N'Fixed'
+        FROM #Phones AS ph;
+
+        UPDATE c
+        SET c.Phone = ph.NewPhone
+        FROM stg.Customers AS c
+        JOIN #Phones AS ph
+          ON ph.CustomerID = c.CustomerID;
+
+        -- both customers are kept, the business has to decide
+        INSERT INTO #Issues (SourceTable, SourceKey, Reason, Action)
+        SELECT N'Customers', CONVERT(NVARCHAR(50), b.CustomerID),
+               CONCAT(N'Possible duplicate of customer ', a.CustomerID, N' (same name and phone)'),
+               N'Flagged'
+        FROM stg.Customers AS a
+        JOIN stg.Customers AS b
+          ON b.CustomerID > a.CustomerID
+         AND b.Phone = a.Phone
+         AND LOWER(LTRIM(RTRIM(b.FullName))) = LOWER(LTRIM(RTRIM(a.FullName)));
+
+        INSERT INTO #Issues (SourceTable, SourceKey, Reason, Action)
+        SELECT N'Customers', CONVERT(NVARCHAR(50), c.CustomerID),
+               N'Email is NULL, not loaded, reported to the source team',
+               N'Flagged'
+        FROM stg.Customers AS c
+        WHERE NULLIF(LTRIM(RTRIM(c.Email)), N'') IS NULL;
+
+        -- converting and cleaning the order values
+        SELECT o.OrderID,
+               ISNULL(NULLIF(LTRIM(RTRIM(o.Status)), N''), N'Unknown') AS OrderStatus,
+               o.CustomerID,
+               o.RestaurantID,
+               o.CourierID,
+               o.PlacedAt,
+               o.AcceptedAt,
+               o.PickedUpAt,
+               o.DeliveredAt,
+               o.CancelledAt,
+               CAST(o.PlacedAt AS DATE) AS OrderDate,
+               LTRIM(RTRIM(o.PaymentMethod)) AS PaymentMethod,
+               CASE WHEN NULLIF(LTRIM(RTRIM(o.PromoCode)), N'') IS NULL
+                    THEN N'No' ELSE N'Yes' END AS HasPromo,
+               CASE o.IsScheduled WHEN 1 THEN N'Yes' WHEN 0 THEN N'No' END AS IsScheduled,
+               o.DeliveryFee AS SourceFee,
+               o.TipAmount AS SourceTip,
+               CASE WHEN o.DeliveryFee IS NULL OR o.DeliveryFee < 0
+                    THEN CAST(0 AS DECIMAL(6,2)) ELSE o.DeliveryFee END AS DeliveryFee,
+               CASE WHEN o.TipAmount IS NULL OR o.TipAmount < 0
+                    THEN CAST(0 AS DECIMAL(6,2)) ELSE o.TipAmount END AS TipAmount,
+               rt.IsRated,
+               rt.RestaurantStars AS SourceRestaurantStars,
+               rt.CourierStars AS SourceCourierStars,
+               CASE WHEN rt.RestaurantStars BETWEEN 1 AND 5 THEN rt.RestaurantStars END AS RestaurantStars,
+               CASE WHEN rt.CourierStars BETWEEN 1 AND 5 THEN rt.CourierStars END AS CourierStars
+        INTO #Orders
+        FROM stg.Orders AS o
+        OUTER APPLY (
+            SELECT TOP (1) 1 AS IsRated, r.RestaurantStars, r.CourierStars
+            FROM stg.Ratings AS r
+            WHERE r.OrderID = o.OrderID
+            ORDER BY r.RatedAt DESC
+        ) AS rt
+        WHERE o.OrderID IS NOT NULL;
+
+        INSERT INTO #Issues (SourceTable, SourceKey, Reason, Action)
+        SELECT N'Orders', N'NULL', N'OrderID is missing', N'Rejected'
+        FROM stg.Orders
+        WHERE OrderID IS NULL;
+
+        SET @RowsRejected = @@ROWCOUNT;
+
+        INSERT INTO #Issues (SourceTable, SourceKey, Reason, Action)
+        SELECT N'Orders', CONVERT(NVARCHAR(50), o.OrderID), x.Reason, x.Action
+        FROM #Orders AS o
+        CROSS APPLY (VALUES
+            (CASE WHEN o.OrderStatus = N'Delivered' AND o.DeliveredAt IS NULL
+                  THEN N'Status is Delivered but DeliveredAt is NULL, DeliveredDateKey set to -1' END,
+             N'Defaulted'),
+            (CASE WHEN o.OrderStatus = N'Cancelled' AND o.CancelledAt IS NULL
+                  THEN N'Status is Cancelled but CancelledAt is NULL, CancelledDateKey set to -1' END,
+             N'Defaulted'),
+            (CASE WHEN o.OrderStatus NOT IN (N'Placed', N'Accepted', N'PickedUp', N'Delivered', N'Cancelled')
+                  THEN CONCAT(N'Unknown status "', o.OrderStatus, N'"') END,
+             N'Flagged'),
+            (CASE WHEN o.AcceptedAt < o.PlacedAt
+                  THEN N'AcceptedAt is earlier than PlacedAt, MinutesToAccept not loaded' END,
+             N'Flagged'),
+            (CASE WHEN o.PickedUpAt < o.AcceptedAt OR o.PickedUpAt < o.PlacedAt
+                  THEN N'PickedUpAt is earlier than AcceptedAt or PlacedAt, MinutesToPickUp not loaded' END,
+             N'Flagged'),
+            (CASE WHEN o.DeliveredAt < o.PickedUpAt
+                  THEN N'DeliveredAt is earlier than PickedUpAt, MinutesToDeliver not loaded'
+                  WHEN o.DeliveredAt < o.AcceptedAt OR o.DeliveredAt < o.PlacedAt
+                  THEN N'DeliveredAt is earlier than AcceptedAt or PlacedAt, MinutesToDeliver not loaded' END,
+             N'Flagged'),
+            (CASE WHEN o.CancelledAt < o.PlacedAt
+                  THEN N'CancelledAt is earlier than PlacedAt' END,
+             N'Flagged'),
+            (CASE WHEN o.SourceFee IS NULL OR o.SourceFee < 0
+                  THEN CONCAT(N'DeliveryFee ', COALESCE(CONVERT(NVARCHAR(20), o.SourceFee), N'NULL'),
+                              N' is missing or negative, set to 0') END,
+             N'Defaulted'),
+            (CASE WHEN o.SourceTip IS NULL OR o.SourceTip < 0
+                  THEN CONCAT(N'TipAmount ', COALESCE(CONVERT(NVARCHAR(20), o.SourceTip), N'NULL'),
+                              N' is missing or negative, set to 0') END,
+             N'Defaulted')
+        ) AS x (Reason, Action)
+        WHERE x.Reason IS NOT NULL;
+
+        INSERT INTO #Issues (SourceTable, SourceKey, Reason, Action)
+        SELECT N'Ratings', CONVERT(NVARCHAR(50), o.OrderID), x.Reason, x.Action
+        FROM #Orders AS o
+        CROSS APPLY (VALUES
+            (CASE WHEN o.SourceRestaurantStars IS NOT NULL AND o.RestaurantStars IS NULL
+                  THEN CONCAT(N'RestaurantStars ', o.SourceRestaurantStars,
+                              N' is outside 1 to 5, set to NULL') END,
+             N'Defaulted'),
+            (CASE WHEN o.SourceCourierStars IS NOT NULL AND o.CourierStars IS NULL
+                  THEN CONCAT(N'CourierStars ', o.SourceCourierStars,
+                              N' is outside 1 to 5, set to NULL') END,
+             N'Defaulted'),
+            (CASE WHEN o.IsRated = 1 AND o.OrderStatus <> N'Delivered'
+                  THEN N'Rating for an order that is not delivered' END,
+             N'Flagged')
+        ) AS x (Reason, Action)
+        WHERE x.Reason IS NOT NULL;
+
+        -- -1 = stage still to come, -2 = stage can never happen (project 2, step 2c)
+        SELECT o.OrderID,
+               ISNULL(dp.DateKey, -1) AS PlacedDateKey,
+               CASE WHEN o.AcceptedAt IS NOT NULL THEN ISNULL(da.DateKey, -1)
+                    WHEN o.OrderStatus = N'Cancelled' THEN -2
+                    ELSE -1
+               END AS AcceptedDateKey,
+               CASE WHEN o.PickedUpAt IS NOT NULL THEN ISNULL(du.DateKey, -1)
+                    WHEN o.OrderStatus = N'Cancelled' THEN -2
+                    ELSE -1
+               END AS PickedUpDateKey,
+               CASE WHEN o.DeliveredAt IS NOT NULL THEN ISNULL(dd.DateKey, -1)
+                    WHEN o.OrderStatus = N'Cancelled' THEN -2
+                    ELSE -1
+               END AS DeliveredDateKey,
+               CASE WHEN o.CancelledAt IS NOT NULL THEN ISNULL(dc.DateKey, -1)
+                    WHEN o.OrderStatus = N'Delivered' THEN -2
+                    ELSE -1
+               END AS CancelledDateKey,
+               ISNULL(c.CustomerKey, -1) AS CustomerKey,
+               ISNULL(r.RestaurantKey, -1) AS RestaurantKey,
+               -- no courier on a cancelled order means there will never be one
+               CASE WHEN o.CourierID IS NULL
+                    THEN CASE WHEN o.OrderStatus = N'Cancelled' THEN -2 ELSE -1 END
+                    ELSE ISNULL(co.CourierKey, -1)
+               END AS CourierKey,
+               ISNULL(f.OrderFlagsKey, -1) AS OrderFlagsKey,
+               CAST(o.OrderStatus AS NVARCHAR(12)) AS OrderStatus,
+               ISNULL(li.ItemCount, 0) AS ItemCount,
+               ISNULL(li.FoodAmount, 0) AS FoodAmount,
+               o.DeliveryFee,
+               o.TipAmount,
+               -- a time that is missing or earlier than the stage before gives NULL
+               CASE WHEN o.AcceptedAt >= o.PlacedAt
+                    THEN DATEDIFF(MINUTE, o.PlacedAt, o.AcceptedAt)
+               END AS MinutesToAccept,
+               CASE WHEN o.PickedUpAt >= o.PlacedAt
+                     AND (o.AcceptedAt IS NULL OR o.PickedUpAt >= o.AcceptedAt)
+                    THEN DATEDIFF(MINUTE, o.PlacedAt, o.PickedUpAt)
+               END AS MinutesToPickUp,
+               CASE WHEN o.DeliveredAt >= o.PlacedAt
+                     AND (o.AcceptedAt IS NULL OR o.DeliveredAt >= o.AcceptedAt)
+                     AND (o.PickedUpAt IS NULL OR o.DeliveredAt >= o.PickedUpAt)
+                    THEN DATEDIFF(MINUTE, o.PlacedAt, o.DeliveredAt)
+               END AS MinutesToDeliver,
+               CAST(o.RestaurantStars AS INT) AS RestaurantStars,
+               CAST(o.CourierStars AS INT) AS CourierStars,
+               o.CourierID
+        INTO #Delivery
+        FROM #Orders AS o
+        LEFT JOIN dim.[Date] AS dp ON dp.FullDate = o.OrderDate
+        LEFT JOIN dim.[Date] AS da ON da.FullDate = CAST(o.AcceptedAt AS DATE)
+        LEFT JOIN dim.[Date] AS du ON du.FullDate = CAST(o.PickedUpAt AS DATE)
+        LEFT JOIN dim.[Date] AS dd ON dd.FullDate = CAST(o.DeliveredAt AS DATE)
+        LEFT JOIN dim.[Date] AS dc ON dc.FullDate = CAST(o.CancelledAt AS DATE)
+        LEFT JOIN dim.Customer AS c
+          ON c.CustomerID = o.CustomerID
+         AND o.OrderDate BETWEEN c.ValidFrom AND c.ValidTo
+        LEFT JOIN dim.Restaurant AS r
+          ON r.RestaurantID = o.RestaurantID
+         AND o.OrderDate BETWEEN r.ValidFrom AND r.ValidTo
+        LEFT JOIN dim.Courier AS co
+          ON co.CourierID = o.CourierID
+         AND o.OrderDate BETWEEN co.ValidFrom AND co.ValidTo
+        LEFT JOIN dim.OrderFlags AS f
+          ON f.PaymentMethod = o.PaymentMethod
+         AND f.HasPromo = o.HasPromo
+         AND f.IsScheduled = o.IsScheduled
+        OUTER APPLY (
+            SELECT SUM(fl.Quantity) AS ItemCount,
+                   SUM(fl.NetAmount) AS FoodAmount
+            FROM fact.OrderLine AS fl
+            WHERE fl.OrderID = o.OrderID
+        ) AS li;
+
+        INSERT INTO #Issues (SourceTable, SourceKey, Reason, Action)
+        SELECT N'Orders', CONVERT(NVARCHAR(50), d.OrderID), x.Reason, N'Defaulted'
+        FROM #Delivery AS d
+        CROSS APPLY (VALUES
+            (CASE WHEN d.PlacedDateKey = -1
+                  THEN N'Order date is not in dim.Date, PlacedDateKey set to -1' END),
+            (CASE WHEN d.CustomerKey = -1
+                  THEN N'No customer version on the order date, CustomerKey set to -1' END),
+            (CASE WHEN d.RestaurantKey = -1
+                  THEN N'No restaurant version on the order date, RestaurantKey set to -1' END),
+            (CASE WHEN d.CourierKey = -1 AND d.CourierID IS NOT NULL
+                  THEN N'No courier version on the order date, CourierKey set to -1' END),
+            (CASE WHEN d.OrderFlagsKey = -1
+                  THEN N'Unknown payment method or flags, OrderFlagsKey set to -1' END)
+        ) AS x (Reason)
+        WHERE x.Reason IS NOT NULL;
+
+        -- restaurant in another city than the customer lived in on the order date
+        -- Rustavi is next to Tbilisi, so these orders are normal
+        INSERT INTO #Issues (SourceTable, SourceKey, Reason, Action)
+        SELECT N'Orders', CONVERT(NVARCHAR(50), d.OrderID),
+               CONCAT(N'Customer lives in ', c.City, N' but the restaurant is in ', r.City),
+               N'Flagged'
+        FROM #Delivery AS d
+        JOIN dim.Customer AS c
+          ON c.CustomerKey = d.CustomerKey
+        JOIN dim.Restaurant AS r
+          ON r.RestaurantKey = d.RestaurantKey
+        WHERE d.CustomerKey > 0
+          AND d.RestaurantKey > 0
+          AND c.City <> r.City
+          AND NOT EXISTS (
+              SELECT 1
+              FROM (VALUES (N'Rustavi', N'Tbilisi'),
+                           (N'Tbilisi', N'Rustavi')) AS n (CustomerCity, RestaurantCity)
+              WHERE n.CustomerCity = c.City
+                AND n.RestaurantCity = r.City
+          );
+
+        -- each problem is logged only once, whatever night it was found
+        INSERT INTO etl.RejectedRows (LoadDate, SourceTable, SourceKey, Reason, Action)
+        SELECT DISTINCT @LoadDate, i.SourceTable, i.SourceKey, i.Reason, i.Action
+        FROM #Issues AS i
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM etl.RejectedRows AS rr
+            WHERE rr.SourceTable = i.SourceTable
+              AND rr.SourceKey = i.SourceKey
+              AND rr.Reason = i.Reason
+              AND rr.Action = i.Action
+        );
+
+        -- updating only orders that really changed
+        UPDATE f
+        SET f.PlacedDateKey = d.PlacedDateKey,
+            f.AcceptedDateKey = d.AcceptedDateKey,
+            f.PickedUpDateKey = d.PickedUpDateKey,
+            f.DeliveredDateKey = d.DeliveredDateKey,
+            f.CancelledDateKey = d.CancelledDateKey,
+            f.CustomerKey = d.CustomerKey,
+            f.RestaurantKey = d.RestaurantKey,
+            f.CourierKey = d.CourierKey,
+            f.OrderFlagsKey = d.OrderFlagsKey,
+            f.OrderStatus = d.OrderStatus,
+            f.ItemCount = d.ItemCount,
+            f.FoodAmount = d.FoodAmount,
+            f.DeliveryFee = d.DeliveryFee,
+            f.TipAmount = d.TipAmount,
+            f.MinutesToAccept = d.MinutesToAccept,
+            f.MinutesToPickUp = d.MinutesToPickUp,
+            f.MinutesToDeliver = d.MinutesToDeliver,
+            f.RestaurantStars = d.RestaurantStars,
+            f.CourierStars = d.CourierStars
+        FROM fact.OrderDelivery AS f
+        JOIN #Delivery AS d
+          ON d.OrderID = f.OrderID
+        WHERE EXISTS (
+            SELECT f.PlacedDateKey, f.AcceptedDateKey, f.PickedUpDateKey,
+                   f.DeliveredDateKey, f.CancelledDateKey,
+                   f.CustomerKey, f.RestaurantKey, f.CourierKey, f.OrderFlagsKey,
+                   f.OrderStatus, f.ItemCount, f.FoodAmount, f.DeliveryFee, f.TipAmount,
+                   f.MinutesToAccept, f.MinutesToPickUp, f.MinutesToDeliver,
+                   f.RestaurantStars, f.CourierStars
+            EXCEPT
+            SELECT d.PlacedDateKey, d.AcceptedDateKey, d.PickedUpDateKey,
+                   d.DeliveredDateKey, d.CancelledDateKey,
+                   d.CustomerKey, d.RestaurantKey, d.CourierKey, d.OrderFlagsKey,
+                   d.OrderStatus, d.ItemCount, d.FoodAmount, d.DeliveryFee, d.TipAmount,
+                   d.MinutesToAccept, d.MinutesToPickUp, d.MinutesToDeliver,
+                   d.RestaurantStars, d.CourierStars
+        );
+
+        SET @RowsUpdated = @@ROWCOUNT;
+
+        INSERT INTO fact.OrderDelivery
+            (OrderID, PlacedDateKey, AcceptedDateKey, PickedUpDateKey,
+             DeliveredDateKey, CancelledDateKey,
+             CustomerKey, RestaurantKey, CourierKey, OrderFlagsKey,
+             OrderStatus, ItemCount, FoodAmount, DeliveryFee, TipAmount,
+             MinutesToAccept, MinutesToPickUp, MinutesToDeliver,
+             RestaurantStars, CourierStars)
+        SELECT d.OrderID, d.PlacedDateKey, d.AcceptedDateKey, d.PickedUpDateKey,
+               d.DeliveredDateKey, d.CancelledDateKey,
+               d.CustomerKey, d.RestaurantKey, d.CourierKey, d.OrderFlagsKey,
+               d.OrderStatus, d.ItemCount, d.FoodAmount, d.DeliveryFee, d.TipAmount,
+               d.MinutesToAccept, d.MinutesToPickUp, d.MinutesToDeliver,
+               d.RestaurantStars, d.CourierStars
+        FROM #Delivery AS d
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM fact.OrderDelivery AS f
+            WHERE f.OrderID = d.OrderID
+        );
+
+        SET @RowsInserted = @@ROWCOUNT;
+
+        COMMIT TRANSACTION;
+
+        UPDATE etl.LoadLog
+        SET FinishedAt = SYSDATETIME(),
+            Status = N'Succeeded',
+            RowsRead = @RowsRead,
+            RowsInserted = @RowsInserted,
+            RowsUpdated = @RowsUpdated,
+            RowsRejected = @RowsRejected
+        WHERE LogID = @LogID;
+    END TRY
+
+    BEGIN CATCH
+        -- rolling back first, then saving error
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+
+        UPDATE etl.LoadLog
+        SET FinishedAt = SYSDATETIME(),
+            Status = N'Failed',
+            RowsRead = @RowsRead,
+            RowsInserted = @RowsInserted,
+            RowsUpdated = @RowsUpdated,
+            RowsRejected = @RowsRejected,
+            ErrorMessage = ERROR_MESSAGE()
+        WHERE LogID = @LogID;
+
+        THROW;
+    END CATCH;
+END;
+GO
