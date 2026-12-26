@@ -771,8 +771,8 @@ begin
 end;
 go
 
--- STEP 4 RUN
--- run by hand after Night 2
+-- STEP 4 
+-- run Night 2
 /*
 use GemoGoLake;
 go
